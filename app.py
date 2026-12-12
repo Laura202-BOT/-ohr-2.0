@@ -11,459 +11,432 @@ client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# ── MEDICAL STANDARDS (Dr. Merhi, June 21) ──
-SLEEP_RED_HIGH = 11.0      # above 11 hrs → red
-SLEEP_RED_LOW = 4.0        # below 4 hrs → red
-SLEEP_RECOMMENDED_MIN = 7.0
-NIGHT_GREEN_MAX = 30       # 0-30 min → green
-NIGHT_YELLOW_MAX = 150     # 31-150 min → yellow, above → red
-
-
-def sleep_color(hours):
-    """Red = deviates from medical standard. Yellow = under recommended but consistent."""
-    if hours > SLEEP_RED_HIGH or hours < SLEEP_RED_LOW:
-        return "red", "Outside medical standard"
-    if hours < SLEEP_RECOMMENDED_MIN:
-        return "yellow", "Below recommended"
-    return "green", "Within standard"
-
-
-def night_color(minutes):
-    if minutes > NIGHT_YELLOW_MAX:
-        return "red", "Elevated"
-    if minutes > NIGHT_GREEN_MAX:
-        return "yellow", "Above typical"
-    return "green", "Within standard"
-
-
-def circadian_color(current, baseline):
-    """Yellow: >1 pt drop or >50% change. Red: >2 pt drop."""
-    drop = baseline - current
-    pct = abs(current - baseline) / baseline * 100 if baseline else 0
-    if drop > 2:
-        return "red", "Significant disruption"
-    if drop > 1 or pct > 50:
-        return "yellow", "Change detected"
-    return "green", "Stable"
-
-
-def movement_color(pct_change):
-    if abs(pct_change) > 50:
-        return "yellow", "Change detected"
-    return "green", "Within standard"
-
-
-def sleep_pattern(df_recent):
-    """Consolidated vs fragmented — Dr. Merhi requirement."""
-    avg = df_recent["sleep_hours"].mean()
-    if "longest_sleep_block" in df_recent.columns:
-        longest = df_recent["longest_sleep_block"].mean()
-        fragmented = longest < (avg * 0.7)
-        return avg, ("fragmented" if fragmented else "consolidated"), longest
-    return avg, "consolidated", avg
-
-
-HTML = """
+HTML_TEMPLATE = """
 <!DOCTYPE html>
-<html><head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Ohr — Pre-Session Summary</title>
-<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ohr — Pre-Session Behavioral Summary</title>
 <style>
-*{margin:0;padding:0;box-sizing:border-box;}
-body{font-family:'DM Sans',sans-serif;background:#f4f3ee;color:#2c2c2a;padding:2rem;}
-body.dark{background:#1a1a18;color:#e8e6e0;}
-.container{max-width:740px;margin:0 auto;}
-.controls{position:fixed;top:16px;right:20px;display:flex;gap:8px;z-index:100;}
-.btn-ctl{background:#fff;border:2px solid #0F6E56;border-radius:20px;padding:7px 14px;cursor:pointer;font-size:12px;font-weight:700;color:#0F6E56;}
-body.dark .btn-ctl{background:#242421;border-color:#1D9E75;color:#1D9E75;}
-.font-ctl{display:flex;gap:4px;background:#fff;border:2px solid #0F6E56;border-radius:20px;padding:5px 10px;}
-body.dark .font-ctl{background:#242421;border-color:#1D9E75;}
-.fbtn{background:none;border:none;cursor:pointer;color:#0F6E56;font-weight:700;padding:2px 6px;border-radius:6px;}
-body.dark .fbtn{color:#1D9E75;}
-.fbtn.active{background:#0F6E56;color:#fff;}
-.header{display:flex;justify-content:space-between;padding-bottom:14px;border-bottom:2px solid #0F6E56;margin:48px 0 16px;}
-.tag{font-size:11px;font-weight:700;color:#0F6E56;text-transform:uppercase;letter-spacing:.1em;}
-.pname{font-size:22px;font-weight:700;}
-.pmeta{font-size:12px;color:#888780;margin-top:3px;}
-.appt{text-align:right;}
-.plain{background:#fff;border-left:5px solid #0F6E56;border-radius:0 12px 12px 0;padding:16px 20px;margin-bottom:16px;font-size:17px;font-weight:600;line-height:1.6;box-shadow:0 3px 10px rgba(0,0,0,.07);}
-body.dark .plain{background:#242421;}
-.plain.red{border-left-color:#C0392B;}
-.plain.yellow{border-left-color:#BA7517;}
-.plain.green{border-left-color:#0F6E56;}
-.real-banner{background:rgba(29,158,117,.1);border:1.5px solid #1D9E75;border-radius:10px;padding:10px 16px;margin-bottom:14px;font-size:12px;color:#0F6E56;}
-.section{font-size:11px;font-weight:700;color:#888780;text-transform:uppercase;letter-spacing:.08em;margin-bottom:10px;}
-.cards{display:flex;flex-direction:column;gap:12px;margin-bottom:16px;}
-.card{background:#fff;border-radius:14px;padding:18px 20px;box-shadow:0 4px 14px rgba(0,0,0,.09);border:1px solid #e8e6e0;border-left:5px solid #ccc;}
-body.dark .card{background:#242421;border-color:#333331;}
-.card.green{border-left-color:#0F6E56;}
-.card.yellow{border-left-color:#BA7517;}
-.card.red{border-left-color:#C0392B;}
-.ctop{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
-.cname{font-size:14px;font-weight:700;}
-.badge{font-size:10px;padding:3px 10px;border-radius:10px;font-weight:700;}
-.badge.green{background:#e8f8f0;color:#0F6E56;border:1.5px solid #0F6E56;}
-.badge.yellow{background:#fef3e2;color:#854F0B;border:1.5px solid #BA7517;}
-.badge.red{background:#fde8e8;color:#C0392B;border:1.5px solid #C0392B;}
-body.dark .badge.green{background:#0d2218;}
-body.dark .badge.yellow{background:#2a1f0e;}
-body.dark .badge.red{background:#3a1a1a;}
-.cval{font-size:28px;font-weight:700;}
-.cval.green{color:#0F6E56;}
-.cval.yellow{color:#BA7517;}
-.cval.red{color:#C0392B;}
-.cbase{font-size:12px;color:#888780;margin-top:4px;}
-.med-card{background:#fff;border-radius:14px;padding:18px 20px;box-shadow:0 4px 14px rgba(0,0,0,.09);border:1px solid #e8e6e0;margin-bottom:16px;}
-body.dark .med-card{background:#242421;border-color:#333331;}
-.med-title{font-size:14px;font-weight:700;margin-bottom:10px;}
-.med-stat{font-size:24px;font-weight:700;color:#0F6E56;margin-bottom:6px;}
-.med-sub{font-size:12px;color:#888780;line-height:1.5;}
-.timeline{display:flex;gap:3px;margin:12px 0;flex-wrap:wrap;}
-.tday{width:20px;height:20px;border-radius:4px;font-size:9px;display:flex;align-items:center;justify-content:center;font-weight:700;}
-.tday.taken{background:#0F6E56;color:#fff;}
-.tday.missed{background:#C0392B;color:#fff;}
-.tday.unknown{background:#ddd;color:#888;}
-.summary{background:#fff;border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 4px 14px rgba(0,0,0,.09);border:1px solid #e8e6e0;font-size:14px;line-height:1.8;white-space:pre-wrap;}
-body.dark .summary{background:#242421;border-color:#333331;color:#c8c6c0;}
-.footer{display:flex;justify-content:space-between;padding-top:14px;border-top:1.5px solid #e8e6e0;font-size:9px;color:#888780;}
-.form-wrap{margin-top:56px;}
-.brand{font-size:36px;font-weight:700;color:#0F6E56;letter-spacing:.06em;text-align:center;}
-.tagline{font-size:15px;color:#888780;text-align:center;margin-top:6px;margin-bottom:28px;}
-.form-sec{background:#fff;border-radius:16px;padding:28px;box-shadow:0 4px 16px rgba(0,0,0,.09);}
-body.dark .form-sec{background:#242421;}
-label{font-size:12px;color:#888780;display:block;margin-bottom:7px;text-transform:uppercase;font-weight:700;}
-select,input[type=text]{width:100%;background:#f4f3ee;border:1.5px solid #d3d1c7;border-radius:10px;padding:12px 16px;font-size:15px;margin-bottom:16px;}
-body.dark select,body.dark input{background:#1a1a18;border-color:#444;color:#e8e6e0;}
-.btn{background:#0F6E56;color:#fff;border:none;border-radius:10px;padding:14px 24px;font-size:16px;font-weight:700;cursor:pointer;width:100%;}
-.back{display:block;text-align:center;margin-top:18px;color:#0F6E56;font-weight:700;text-decoration:none;}
-</style></head>
-<body id="body">
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a18; color: #e8e6e0; min-height: 100vh; padding: 2rem; }
+.container { max-width: 720px; margin: 0 auto; }
+.header { display: flex; justify-content: space-between; align-items: flex-start; padding-bottom: 14px; border-bottom: 0.5px solid #333331; margin-bottom: 16px; }
+.orh-tag { font-size: 10px; font-weight: 600; color: #1D9E75; text-transform: uppercase; letter-spacing: .1em; margin-bottom: 3px; }
+.patient-name { font-size: 18px; font-weight: 500; color: #f0ede6; }
+.patient-meta { font-size: 11px; color: #888780; margin-top: 2px; }
+.appt-lbl { font-size: 10px; color: #1D9E75; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 2px; text-align: right; }
+.appt-date { font-size: 13px; font-weight: 500; color: #f0ede6; text-align: right; }
+.appt-dr { font-size: 11px; color: #888780; margin-top: 2px; text-align: right; }
+.alert-box { background: #2a1f0e; border: 0.5px solid #BA7517; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+.alert-title { font-size: 12px; font-weight: 500; color: #EF9F27; margin-bottom: 4px; }
+.alert-body { font-size: 11px; color: #c4a05a; line-height: 1.5; }
+.stable-box { background: #0d2218; border: 0.5px solid #0F6E56; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+.stable-title { font-size: 12px; font-weight: 500; color: #1D9E75; margin-bottom: 4px; }
+.stable-body { font-size: 11px; color: #1D9E75; line-height: 1.5; }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+.stat-card { background: #242421; border: 0.5px solid #333331; border-radius: 8px; padding: 10px 12px; }
+.stat-lbl { font-size: 9px; color: #888780; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 3px; }
+.stat-val { font-size: 14px; font-weight: 500; }
+.stat-sub { font-size: 9px; color: #888780; margin-top: 2px; }
+.c-amber { color: #EF9F27; }
+.c-teal { color: #1D9E75; }
+.c-red { color: #E24B4A; }
+.c-light { color: #e8e6e0; }
+.section-lbl { font-size: 9px; font-weight: 500; color: #888780; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 8px; }
+.signals { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 14px; }
+.sig-card { background: #242421; border: 0.5px solid #333331; border-radius: 8px; padding: 12px 14px; border-left-width: 3px; }
+.sig-card.green { border-left: 3px solid #1D9E75; }
+.sig-card.yellow { border-left: 3px solid #EF9F27; }
+.sig-card.red { border-left: 3px solid #E24B4A; }
+.sig-name { font-size: 12px; font-weight: 500; color: #e8e6e0; margin-bottom: 4px; }
+.sig-val { font-size: 18px; font-weight: 600; margin-bottom: 2px; }
+.sig-note { font-size: 10px; color: #888780; line-height: 1.4; }
+.badge { font-size: 9px; padding: 2px 7px; border-radius: 8px; font-weight: 500; float: right; }
+.b-green { background: #0d2218; color: #1D9E75; border: 0.5px solid #0F6E56; }
+.b-yellow { background: #2a1f0e; color: #EF9F27; border: 0.5px solid #BA7517; }
+.b-red { background: #3a1a1a; color: #E24B4A; border: 0.5px solid #A32D2D; }
+.med-card { background: #242421; border: 0.5px solid #333331; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+.med-title { font-size: 12px; font-weight: 500; color: #e8e6e0; margin-bottom: 8px; }
+.med-stat { font-size: 16px; font-weight: 600; color: #1D9E75; margin-bottom: 8px; }
+.timeline { display: flex; gap: 3px; flex-wrap: wrap; margin-bottom: 8px; }
+.tday { width: 18px; height: 18px; border-radius: 3px; font-size: 8px; display: flex; align-items: center; justify-content: center; font-weight: 600; }
+.tday.taken { background: #0d2218; color: #1D9E75; border: 0.5px solid #0F6E56; }
+.tday.missed { background: #3a1a1a; color: #E24B4A; border: 0.5px solid #A32D2D; }
+.med-note { font-size: 10px; color: #888780; line-height: 1.4; }
+.summary-box { background: #242421; border: 0.5px solid #333331; border-radius: 8px; padding: 14px; margin-bottom: 14px; white-space: pre-wrap; font-size: 12px; color: #c8c6c0; line-height: 1.7; }
+.footer { display: flex; justify-content: space-between; align-items: flex-end; padding-top: 12px; border-top: 0.5px solid #333331; margin-top: 8px; }
+.footer-brand { font-size: 12px; font-weight: 600; color: #1D9E75; letter-spacing: .08em; }
+.footer-disc { font-size: 8px; color: #666663; margin-top: 2px; line-height: 1.4; max-width: 280px; }
+.footer-right { font-size: 9px; color: #666663; text-align: right; line-height: 1.6; }
+.form-section { background: #242421; border: 0.5px solid #333331; border-radius: 8px; padding: 20px; margin-bottom: 20px; }
+.form-title { font-size: 14px; font-weight: 500; color: #f0ede6; margin-bottom: 16px; }
+.form-group { margin-bottom: 14px; }
+label { font-size: 11px; color: #888780; display: block; margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
+select, input[type=text] { width: 100%; background: #1a1a18; border: 0.5px solid #444442; border-radius: 6px; color: #e8e6e0; padding: 8px 12px; font-size: 13px; }
+select:focus, input:focus { outline: none; border-color: #1D9E75; }
+.btn { background: #0F6E56; color: #fff; border: none; border-radius: 6px; padding: 10px 24px; font-size: 13px; font-weight: 500; cursor: pointer; width: 100%; margin-top: 4px; }
+.btn:hover { background: #1D9E75; }
+</style>
+</head>
+<body>
+<div class="container">
 
-<div class="controls">
-  <div class="font-ctl">
-    <button class="fbtn" onclick="setFont('sm')" style="font-size:11px">A</button>
-    <button class="fbtn active" id="fmd" onclick="setFont('md')" style="font-size:14px">A</button>
-    <button class="fbtn" onclick="setFont('lg')" style="font-size:18px">A</button>
-  </div>
-  <button class="btn-ctl" onclick="tog()"><span id="ticon">🌙</span> <span id="tlbl">Dark</span></button>
+{% if not summary %}
+<div style="text-align:center; margin-bottom: 24px;">
+  <div style="font-size: 28px; font-weight: 500; color: #1D9E75; letter-spacing: .06em;">OHR</div>
+  <div style="font-size: 13px; color: #888780; margin-top: 4px;">Pre-Session Behavioral Summary Generator</div>
+  <div style="font-size: 11px; color: #444442; margin-top: 8px; font-style: italic;">Clinical decision-support only. Not a diagnostic tool.</div>
 </div>
 
-<div class="container">
-{% if not summary %}
-<div class="form-wrap">
-  <div class="brand">OHR</div>
-  <div class="tagline">Pre-Session Behavioral Summary</div>
-  <div class="form-sec">
-    <form method="POST">
+<div class="form-section">
+  <div class="form-title">Generate Pre-Session Summary</div>
+  <form method="POST">
+    <div class="form-group">
       <label>Patient File</label>
       <select name="patient_file">
-        <option value="ohr_synthetic_patient_001.csv">Patient 001 — Manic (Synthetic)</option>
-        <option value="ohr_synthetic_patient_002_depressive.csv">Patient 002 — Depressive (Synthetic)</option>
-        <option value="ohr_real_patient_laura.csv">Patient 003 — Real Apple Watch Data</option>
+        <option value="ohr_synthetic_patient_001.csv">Patient 001 — Manic Episode (Synthetic)</option>
+        <option value="ohr_synthetic_patient_002_depressive.csv">Patient 002 — Depressive Episode (Synthetic)</option>
       </select>
-      <label>Patient</label>
-      <input type="text" name="patient_id" value="James R. — #OHR-0042">
+    </div>
+    <div class="form-group">
+      <label>Patient ID</label>
+      <input type="text" name="patient_id" value="Marcus T. — Patient #OHR-0042">
+    </div>
+    <div class="form-group">
       <label>Clinician</label>
       <input type="text" name="clinician" value="Dr. N. Hussain · Rutgers Psychiatry">
+    </div>
+    <div class="form-group">
       <label>Appointment</label>
-      <input type="text" name="appt_date" value="Jul 15, 2026 · 11:00 AM">
-      <button type="submit" class="btn">Generate Summary</button>
-    </form>
-  </div>
+      <input type="text" name="appt_date" value="Dec 15, 2026 · 11:00 AM">
+    </div>
+    <button type="submit" class="btn">Generate Summary</button>
+  </form>
 </div>
 {% endif %}
 
 {% if summary %}
 <div class="header">
   <div>
-    <div class="tag">Pre-Session Behavioral Summary</div>
-    <div class="pname">{{ patient_id }}</div>
-    <div class="pmeta">Bipolar I · Outpatient · 21-day monitoring period</div>
+    <div class="orh-tag">Pre-Session Behavioral Summary</div>
+    <div class="patient-name">{{ patient_id }}</div>
+    <div class="patient-meta">Bipolar I Disorder · Outpatient · Monitoring period: 21 days</div>
   </div>
-  <div class="appt">
-    <div class="tag">Appointment</div>
-    <div style="font-size:14px;font-weight:700">{{ appt_date }}</div>
-    <div class="pmeta">{{ clinician }}</div>
+  <div>
+    <div class="appt-lbl">Appointment</div>
+    <div class="appt-date">{{ appt_date }}</div>
+    <div class="appt-dr">{{ clinician }}</div>
   </div>
 </div>
 
-{% if real_data %}
-<div class="real-banner">🔬 <strong>Real passive data</strong> — Apple Watch via Apple Health. Not synthetic.</div>
+{% if alert %}
+<div class="alert-box">
+  <div class="alert-title">Behavioral Change — Review Recommended</div>
+  <div class="alert-body">{{ alert }}</div>
+</div>
+{% else %}
+<div class="stable-box">
+  <div class="stable-title">No Significant Changes — Within Individual Baseline</div>
+  <div class="stable-body">All signals within or near this patient's normal range. No significant deviations detected.</div>
+</div>
 {% endif %}
 
-<div class="plain {{ overall_color }}">{{ plain_english }}</div>
-
-<div class="section">Behavioral Signals — 14 Days vs Individual Baseline</div>
-<div class="cards">
-
-  <div class="card {{ sleep_c }}">
-    <div class="ctop">
-      <span class="cname">Average Sleep Time</span>
-      <span class="badge {{ sleep_c }}">{{ sleep_lbl }}</span>
-    </div>
-    <div class="cval {{ sleep_c }}">{{ sleep_avg }} hrs</div>
-    <div class="cbase">{{ sleep_pattern_txt }} · Baseline {{ baseline_sleep }} hrs · {{ sleep_pct }}%</div>
+<div class="stats">
+  <div class="stat-card">
+    <div class="stat-lbl">Overall Pattern</div>
+    <div class="stat-val {{ trend_color }}">{{ overall_trend }}</div>
+    <div class="stat-sub">vs. patient baseline</div>
   </div>
-
-  <div class="card {{ circ_c }}">
-    <div class="ctop">
-      <span class="cname">Circadian Rhythm</span>
-      <span class="badge {{ circ_c }}">{{ circ_lbl }}</span>
-    </div>
-    <div class="cval {{ circ_c }}">{{ circ_avg }} / 4</div>
-    <div class="cbase">Baseline {{ baseline_circ }} / 4 · {{ circ_change }} point change</div>
+  <div class="stat-card">
+    <div class="stat-lbl">Summary Confidence</div>
+    <div class="stat-val c-teal">{{ confidence }}</div>
+    <div class="stat-sub">{{ corroborating }} signals corroborated</div>
   </div>
-
-  <div class="card {{ night_c }}">
-    <div class="ctop">
-      <span class="cname">Late Night Usage</span>
-      <span class="badge {{ night_c }}">{{ night_lbl }}</span>
-    </div>
-    <div class="cval {{ night_c }}">{{ night_avg }} min</div>
-    <div class="cbase">12am–4am · Baseline {{ baseline_night }} min · {{ night_pct }}%</div>
+  <div class="stat-card">
+    <div class="stat-lbl">Medication Pattern</div>
+    <div class="stat-val {{ med_color }}">{{ med_status }}</div>
+    <div class="stat-sub">behavioral inference only</div>
   </div>
-
-  <div class="card {{ move_c }}">
-    <div class="ctop">
-      <span class="cname">24-Hour Movement</span>
-      <span class="badge {{ move_c }}">{{ move_lbl }}</span>
-    </div>
-    <div class="cval {{ move_c }}">{{ steps_avg }} steps</div>
-    <div class="cbase">Baseline {{ baseline_steps }} steps · {{ steps_pct }}%</div>
-  </div>
-
 </div>
 
-<div class="section">Medication Adherence</div>
+<div class="section-lbl">Behavioral Signals — Last 14 Days vs. Individual Baseline</div>
+<div class="signals">
+  <div class="sig-card {{ sleep_c }}">
+    <span class="badge b-{{ sleep_c }}">{{ sleep_label }}</span>
+    <div class="sig-name">Average Sleep Time</div>
+    <div class="sig-val {{ sleep_color }}">{{ sleep_avg }} hrs/night</div>
+    <div class="sig-note">{{ sleep_pattern_txt }} · Baseline {{ baseline_sleep }} hrs · {{ sleep_pct }}%</div>
+  </div>
+  <div class="sig-card {{ circ_c }}">
+    <span class="badge b-{{ circ_c }}">{{ circ_label }}</span>
+    <div class="sig-name">Circadian Rhythm</div>
+    <div class="sig-val {{ circ_color }}">{{ social_avg }}/4</div>
+    <div class="sig-note">Baseline {{ baseline_social }}/4 · {{ social_change }} point change</div>
+  </div>
+  <div class="sig-card {{ night_c }}">
+    <span class="badge b-{{ night_c }}">{{ night_label }}</span>
+    <div class="sig-name">Late Night Usage</div>
+    <div class="sig-val {{ night_color }}">{{ night_avg }} min</div>
+    <div class="sig-note">12am–4am · Baseline {{ baseline_night }} min · {{ night_pct }}%</div>
+  </div>
+  <div class="sig-card {{ steps_c }}">
+    <span class="badge b-{{ steps_c }}">{{ steps_label }}</span>
+    <div class="sig-name">24-Hour Movement</div>
+    <div class="sig-val {{ steps_color }}">{{ steps_avg }} steps/day</div>
+    <div class="sig-note">Baseline {{ baseline_steps }} steps · {{ steps_pct }}%</div>
+  </div>
+</div>
+
+<div class="section-lbl">Medication Adherence — Behavioral Inference</div>
 <div class="med-card">
-  <div class="med-title">Medication Adherence — Behavioral Inference</div>
-  <div class="med-stat">{{ med_taken }} / {{ med_total }} days</div>
+  <div class="med-title">Medication Adherence Pattern</div>
+  <div class="med-stat {{ med_color }}">{{ med_taken }} / {{ med_total }} days taken</div>
   <div class="timeline">
-    {% for d in med_timeline %}
-    <div class="tday {{ d.status }}" title="Day {{ d.day }}">{{ d.day }}</div>
-    {% endfor %}
+    {% for d in med_timeline %}<div class="tday {{ d.status }}" title="Day {{ d.day }}">{{ d.day }}</div>{% endfor %}
   </div>
-  <div class="med-sub">{{ med_note }}</div>
+  <div class="med-note">{{ med_note }}</div>
 </div>
 
-<div class="section">AI-Generated Collateral Summary</div>
-<div class="summary">{{ summary }}</div>
+<div class="section-lbl">AI-Generated Collateral Summary</div>
+<div class="summary-box">{{ summary }}</div>
 
 <div class="footer">
-  <div><strong style="color:#0F6E56">OHR</strong><br>Collateral tool only. Not diagnostic. Signals relative to individual baseline.</div>
-  <div style="text-align:right">Generated {{ generated_time }}<br>Validated by Dr. Wirtz & Dr. Hussain<br>Rutgers · Dept. of Psychiatry</div>
+  <div>
+    <div class="footer-brand">OHR</div>
+    <div class="footer-disc">Clinical decision-support only. Not a diagnostic tool. All signals relative to individual baseline. Clinician judgment supersedes all outputs.</div>
+  </div>
+  <div class="footer-right">
+    Generated {{ generated_time }}<br>
+    Signal framework validated by Dr. Wirtz and Dr. Hussain<br>
+    Rutgers University Hospital · Dept. of Psychiatry
+  </div>
 </div>
 
-<a href="/" class="back">Generate another summary</a>
+<div style="margin-top: 16px; text-align: center;">
+  <a href="/" style="color: #1D9E75; font-size: 12px; text-decoration: none;">Generate another summary</a>
+</div>
 {% endif %}
-</div>
 
-<script>
-function tog(){
-  const b=document.getElementById('body');
-  b.classList.toggle('dark');
-  document.getElementById('tlbl').textContent=b.classList.contains('dark')?'Light':'Dark';
-  document.getElementById('ticon').textContent=b.classList.contains('dark')?'☀️':'🌙';
-}
-function setFont(s){
-  const sc={sm:0.85,md:1.0,lg:1.2}[s];
-  document.querySelectorAll('.plain,.cname,.cval,.cbase,.badge,.med-title,.med-stat,.med-sub,.summary,.pname,.pmeta,.section').forEach(e=>{
-    const b=parseFloat(e.dataset.base||getComputedStyle(e).fontSize);
-    if(!e.dataset.base)e.dataset.base=b;
-    e.style.fontSize=(b*sc)+'px';
-  });
-  document.querySelectorAll('.fbtn').forEach(b=>b.classList.remove('active'));
-  event.target.classList.add('active');
-}
-</script>
-</body></html>
+</div>
+</body>
+</html>
 """
+
+
+# ── Color logic (Dr. Merhi): one color for abnormal ──
+# green = within medical standard; yellow = change or low-but-within-baseline; red = deviates from BOTH
+def sleep_color_fn(hours):
+    if hours > 11 or hours < 4:
+        return "red", "Outside standard"
+    if hours < 7:
+        return "yellow", "Below recommended"
+    return "green", "Within standard"
+
+def night_color_fn(minutes):
+    if minutes > 150:
+        return "red", "Elevated"
+    if minutes > 30:
+        return "yellow", "Above typical"
+    return "green", "Within standard"
+
+def circadian_color_fn(current, baseline):
+    drop = baseline - current
+    pct = abs(current - baseline) / baseline * 100 if baseline else 0
+    if drop > 2:
+        return "red", "Disrupted"
+    if drop > 1 or pct > 50:
+        return "yellow", "Change noted"
+    return "green", "Stable"
+
+def movement_color_fn(pct_change):
+    if abs(pct_change) > 50:
+        return "yellow", "Change noted"
+    return "green", "Within standard"
 
 
 @app.route("/", methods=["GET", "POST"])
 def index():
     if request.method == "GET":
-        return render_template_string(HTML, summary=None, real_data=False)
+        return render_template_string(HTML_TEMPLATE, summary=None)
 
     patient_file = request.form.get("patient_file")
-    patient_id = request.form.get("patient_id")
-    clinician = request.form.get("clinician")
-    appt_date = request.form.get("appt_date")
+    patient_id   = request.form.get("patient_id")
+    clinician    = request.form.get("clinician")
+    appt_date    = request.form.get("appt_date")
 
     df = pd.read_csv(os.path.join(BASE_DIR, patient_file))
-    real_data = patient_file == "ohr_real_patient_laura.csv"
+    baseline = df[df['day'] <= 7]
+    recent   = df[df['day'] > 7]
 
-    baseline = df[df["day"] <= 7]
-    recent = df[df["day"] > 7]
+    b_sleep  = baseline['sleep_hours'].mean()
+    b_night  = baseline['late_night_usage_minutes'].mean()
+    b_steps  = baseline['step_count'].mean()
+    b_social = baseline['social_rhythm_score'].mean()
 
-    # ── SLEEP (consolidated vs fragmented) ──
-    b_sleep = baseline["sleep_hours"].mean()
-    r_sleep, pattern, longest = sleep_pattern(recent)
-    sleep_pct = round(((r_sleep - b_sleep) / max(b_sleep, 0.1)) * 100)
-    sleep_c, sleep_lbl = sleep_color(r_sleep)
-    if pattern == "fragmented":
-        sleep_pattern_txt = f"Fragmented — longest block {longest:.1f} hrs"
+    r_sleep  = recent['sleep_hours'].mean()
+    r_night  = recent['late_night_usage_minutes'].mean()
+    r_steps  = recent['step_count'].mean()
+    r_social = recent['social_rhythm_score'].mean()
+
+    sleep_pct  = round(((r_sleep - b_sleep) / b_sleep) * 100)
+    night_pct  = round(((r_night - b_night) / max(b_night, 1)) * 100)
+    steps_pct  = round(((r_steps - b_steps) / b_steps) * 100)
+    social_chg = round(r_social - b_social, 1)
+
+    # Sleep consolidated vs fragmented (Dr. Merhi)
+    if 'sleep_interrupted' in df.columns:
+        interrupted = recent['sleep_interrupted'].mean()
+        sleep_pattern_txt = "Fragmented sleep" if interrupted > 0.5 else "Consolidated sleep"
     else:
-        sleep_pattern_txt = "Consolidated"
+        sleep_pattern_txt = "Consolidated sleep"
 
-    # ── CIRCADIAN ──
-    if "social_rhythm_score" in df.columns:
-        b_circ = baseline["social_rhythm_score"].mean()
-        r_circ = recent["social_rhythm_score"].mean()
-    else:
-        b_circ = r_circ = 3.5
-    circ_change = round(r_circ - b_circ, 1)
-    circ_c, circ_lbl = circadian_color(r_circ, b_circ)
+    # Colors (Dr. Merhi thresholds)
+    sleep_c, sleep_label = sleep_color_fn(r_sleep)
+    night_c, night_label = night_color_fn(r_night)
+    circ_c, circ_label   = circadian_color_fn(r_social, b_social)
+    steps_c, steps_label = movement_color_fn(steps_pct)
 
-    # ── LATE NIGHT ──
-    if "late_night_usage_minutes" in df.columns:
-        b_night = baseline["late_night_usage_minutes"].mean()
-        r_night = recent["late_night_usage_minutes"].mean()
-    elif "late_night_steps" in df.columns:
-        b_night = baseline["late_night_steps"].mean()
-        r_night = recent["late_night_steps"].mean()
-    else:
-        b_night = r_night = 0
-    night_pct = round(((r_night - b_night) / max(b_night, 1)) * 100)
-    night_c, night_lbl = night_color(r_night)
+    color_map = {"green": "c-teal", "yellow": "c-amber", "red": "c-red"}
+    sleep_color = color_map[sleep_c]
+    night_color = color_map[night_c]
+    circ_color  = color_map[circ_c]
+    steps_color = color_map[steps_c]
 
-    # ── MOVEMENT ──
-    b_steps = baseline["step_count"].mean()
-    r_steps = recent["step_count"].mean()
-    steps_pct = round(((r_steps - b_steps) / max(b_steps, 1)) * 100)
-    move_c, move_lbl = movement_color(steps_pct)
-
-    # ── MEDICATION (quantified + timeline) ──
+    # Medication: quantified, plotted against the recent window (Dr. Merhi)
     med_timeline = []
-    if "medication_taken" in df.columns:
-        for _, row in recent.iterrows():
-            status = "taken" if row["medication_taken"] == 1 else "missed"
-            med_timeline.append({"day": int(row["day"]), "status": status})
-        med_taken = int((recent["medication_taken"] == 1).sum())
-        med_total = len(recent)
-    else:
-        med_taken, med_total = 0, 0
-        med_timeline = []
+    for _, row in recent.iterrows():
+        status = "taken" if row['medication_taken'] == 1 else "missed"
+        med_timeline.append({"day": int(row['day']), "status": status})
+    med_taken = int((recent['medication_taken'] == 1).sum())
+    med_total = len(recent)
+    med_missed = med_total - med_taken
+    med_rate = round(med_taken / med_total * 100) if med_total else 0
 
-    if med_total > 0:
-        rate = round(med_taken / med_total * 100)
-        med_note = (
-            f"{rate}% adherence over the recent period. "
-            "Inferred from behavioral routine deviation, not confirmed intake. "
-            "Green = taken, Red = missed. Compare against symptom pattern above."
-        )
+    if med_missed >= 3:
+        med_status = "Routine Change"
+        med_color  = "c-amber"
     else:
-        med_note = "No medication data available for this patient file."
+        med_status = "Consistent"
+        med_color  = "c-teal"
+    med_note = (f"{med_rate}% adherence over the recent period ({med_taken}/{med_total} days). "
+                "Behavioral inference from routine deviation — not confirmed intake. "
+                "Green = taken, Red = missed. Interpret against symptom pattern.")
 
-    # ── OVERALL ──
-    reds = [sleep_c, circ_c, night_c, move_c].count("red")
-    yellows = [sleep_c, circ_c, night_c, move_c].count("yellow")
-    first_name = patient_id.split()[0] if patient_id else "Patient"
+    # Overall pattern — red if any signal deviates from both baseline and standard
+    reds = [sleep_c, circ_c, night_c, steps_c].count("red")
+    yellows = [sleep_c, circ_c, night_c, steps_c].count("yellow")
 
-    if reds >= 1:
-        overall_color = "red"
-        plain_english = f"{first_name} has signals outside medical standard. Review flagged items today."
-    elif yellows >= 2:
-        overall_color = "yellow"
-        plain_english = f"{first_name} shows changes from baseline worth exploring today."
-    elif yellows == 1:
-        overall_color = "yellow"
-        plain_english = f"{first_name} shows one signal change from their normal baseline."
+    is_depressive = sleep_pct > 15 and steps_pct < -20
+    is_manic      = sleep_pct < -15 and (night_pct > 50 or steps_pct > 25)
+
+    if is_manic:
+        overall_trend = "Changes Detected"
+        trend_color   = "c-red"
+        alert_text    = f"Pattern consistent with possible manic shift. Sleep {sleep_pct}% below baseline, late-night activity elevated."
+    elif is_depressive:
+        overall_trend = "Changes Detected"
+        trend_color   = "c-light"
+        alert_text    = f"Pattern consistent with possible depressive episode. Sleep {sleep_pct}% above baseline, mobility reduced."
+    elif reds >= 1 or yellows >= 2:
+        overall_trend = "Some Changes"
+        trend_color   = "c-amber"
+        alert_text    = "Multiple behavioral signals deviating from this patient's baseline. Review flagged signals."
     else:
-        overall_color = "green"
-        plain_english = f"{first_name}'s patterns are consistent with their normal baseline."
+        overall_trend = "Stable"
+        trend_color   = "c-teal"
+        alert_text    = None
+
+    confidence = "High" if (reds + yellows) >= 3 else ("Medium" if (reds + yellows) >= 1 else "Low")
+    corroborating = reds + yellows
 
     clinical_data = f"""
-PATIENT: {patient_id} | Bipolar I | {appt_date} | {clinician}
+PATIENT: {patient_id} | DIAGNOSIS: Bipolar I Disorder
+APPOINTMENT: {appt_date} | {clinician}
 
 BASELINE (Days 1-7):
-  Average Sleep Time: {b_sleep:.1f} hrs
-  Circadian Rhythm: {b_circ:.1f}/4
-  Late Night Usage: {b_night:.0f}
-  24-Hour Movement: {b_steps:.0f} steps
+  Average Sleep Time: {b_sleep:.1f} hrs/night | Late-night: {b_night:.0f} min | Steps: {b_steps:.0f}/day | Circadian: {b_social:.1f}/4
 
 RECENT (Days 8-21):
-  Average Sleep Time: {r_sleep:.1f} hrs ({sleep_pct:+d}%) — {pattern} — {sleep_c.upper()}
-  Circadian Rhythm: {r_circ:.1f}/4 ({circ_change:+.1f}) — {circ_c.upper()}
-  Late Night Usage: {r_night:.0f} ({night_pct:+d}%) — {night_c.upper()}
-  24-Hour Movement: {r_steps:.0f} steps ({steps_pct:+d}%) — {move_c.upper()}
+  Average Sleep Time: {r_sleep:.1f} hrs/night ({sleep_pct:+d}%) [{sleep_c}] | Late-night: {r_night:.0f} min ({night_pct:+d}%) [{night_c}]
+  Steps: {r_steps:.0f}/day ({steps_pct:+d}%) [{steps_c}] | Circadian: {r_social:.1f}/4 (change {social_chg:+.1f}) [{circ_c}]
+  Medication: {med_taken}/{med_total} days taken ({med_rate}%)
 
-MEDICATION: {med_taken}/{med_total} days ({round(med_taken/med_total*100) if med_total else 0}%)
-
-COLOR LOGIC: Green = within medical standard. Yellow = change from baseline or below recommended.
-Red = deviates from BOTH baseline AND medical standard.
+COLOR LOGIC: green = within medical standard; yellow = change or low-but-within-baseline; red = deviates from both baseline AND standard.
 """
 
-    prompt = f"""You are Ohr, a passive behavioral monitoring collateral tool for psychiatrists.
-
-Generate a Pre-Session Behavioral Summary. Rules:
-- Doctors know what these signals mean. Do NOT explain or define them.
-- State the score and its indicator. Nothing more.
-- Never make diagnostic conclusions.
-- Never recommend actions.
-- Use "associated with" not "correlated with".
-- Concise bullet points only.
+    prompt = f"""You are Ohr, a passive behavioral monitoring collateral tool for psychiatrists treating bipolar disorder.
+Generate a concise Pre-Session Behavioral Summary. Doctors already know what these signals mean — do not define or explain them. State the score and its indicator only. Never make diagnostic conclusions. Never recommend actions. Use "associated with" rather than "indicates". Keep it to short bullet points.
 
 {clinical_data}
 
 Format:
-OVERALL: [one phrase]
+OVERALL PATTERN: [one neutral phrase]
 
-SIGNALS:
+SIGNAL OBSERVATIONS:
 • Average Sleep Time: [value, color status, one clause]
 • Circadian Rhythm: [value, color status, one clause]
 • Late Night Usage: [value, color status, one clause]
 • 24-Hour Movement: [value, color status, one clause]
 
-MEDICATION: [adherence rate, one clause on symptom correlation]
+MEDICATION PATTERN: [adherence rate, note it is behavioral inference]
 
-Collateral tool only. All signals relative to individual baseline."""
+IMPORTANT: Collateral tool only. All patterns relative to individual baseline."""
 
     response = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[{"role": "user", "content": prompt}],
         temperature=0.3,
-        max_tokens=500,
+        max_tokens=600
     )
 
-    return render_template_string(
-        HTML,
-        summary=response.choices[0].message.content,
+    summary = response.choices[0].message.content
+    generated_time = datetime.now().strftime("%b %d, %Y · %I:%M %p")
+
+    return render_template_string(HTML_TEMPLATE,
+        summary=summary,
         patient_id=patient_id,
         clinician=clinician,
         appt_date=appt_date,
-        real_data=real_data,
-        plain_english=plain_english,
-        overall_color=overall_color,
-        sleep_avg=round(r_sleep, 1),
-        sleep_pct=f"{sleep_pct:+d}",
-        sleep_c=sleep_c,
-        sleep_lbl=sleep_lbl,
-        sleep_pattern_txt=sleep_pattern_txt,
-        baseline_sleep=round(b_sleep, 1),
-        circ_avg=round(r_circ, 1),
-        circ_change=f"{circ_change:+.1f}",
-        circ_c=circ_c,
-        circ_lbl=circ_lbl,
-        baseline_circ=round(b_circ, 1),
-        night_avg=round(r_night),
-        night_pct=f"{night_pct:+d}",
-        night_c=night_c,
-        night_lbl=night_lbl,
-        baseline_night=round(b_night),
-        steps_avg=round(r_steps),
-        steps_pct=f"{steps_pct:+d}",
-        move_c=move_c,
-        move_lbl=move_lbl,
-        baseline_steps=round(b_steps),
+        alert=alert_text,
+        overall_trend=overall_trend,
+        trend_color=trend_color,
+        confidence=confidence,
+        corroborating=corroborating,
+        med_status=med_status,
+        med_color=med_color,
         med_taken=med_taken,
         med_total=med_total,
         med_timeline=med_timeline,
         med_note=med_note,
-        generated_time=datetime.now().strftime("%b %d, %Y · %I:%M %p"),
+        sleep_avg=round(r_sleep, 1),
+        sleep_pct=f"{sleep_pct:+d}",
+        sleep_c=sleep_c,
+        sleep_color=sleep_color,
+        sleep_label=sleep_label,
+        sleep_pattern_txt=sleep_pattern_txt,
+        baseline_sleep=round(b_sleep, 1),
+        night_avg=round(r_night),
+        night_pct=f"{night_pct:+d}",
+        night_c=night_c,
+        night_color=night_color,
+        night_label=night_label,
+        baseline_night=round(b_night),
+        steps_avg=round(r_steps),
+        steps_pct=f"{steps_pct:+d}",
+        steps_c=steps_c,
+        steps_color=steps_color,
+        steps_label=steps_label,
+        baseline_steps=round(b_steps),
+        social_avg=round(r_social, 1),
+        social_change=social_chg,
+        circ_c=circ_c,
+        circ_color=circ_color,
+        circ_label=circ_label,
+        baseline_social=round(b_social, 1),
+        generated_time=generated_time
     )
 
-
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 5000)), debug=False)
